@@ -17,6 +17,22 @@ type Plan struct {
 	Applyable       bool                   `json:"applyable"` // false when there is nothing to apply
 	// actions (terraform 1.14+) to run on apply, e.g. via -invoke
 	ActionInvocations []*ActionInvocation `json:"action_invocations"`
+	Configuration     *Configuration      `json:"configuration"`
+}
+
+// Configuration is the part of the plan's config that says where changes
+// land: each provider block, keyed "aws", "aws.alias" or "module.x:aws".
+type Configuration struct {
+	ProviderConfig map[string]*ProviderConfig `json:"provider_config"`
+}
+
+type ProviderConfig struct {
+	FullName      string `json:"full_name"` // e.g. registry.terraform.io/hashicorp/aws
+	Alias         string `json:"alias"`
+	ModuleAddress string `json:"module_address"`
+	// argument name → {"constant_value": v} or {"references": [...]};
+	// nested blocks are lists of such maps
+	Expressions map[string]any `json:"expressions"`
 }
 
 // parsePlan decodes `terraform show -json` output exactly as json.Unmarshal

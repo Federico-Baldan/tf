@@ -11,7 +11,8 @@ passes straight through.
 
 > A personal fork of [jdforsythe/tf](https://github.com/jdforsythe/tf) (MIT),
 > with prompts for missing variables, import/move/forget support in the plan
-> tree, and a few display fixes.
+> tree, diffs inside JSON and multi-line strings, the target cloud account
+> above the tree, re-planning with `r`, and a few display fixes.
 
 [![ci](https://github.com/Federico-Baldan/tf/actions/workflows/ci.yml/badge.svg)](https://github.com/Federico-Baldan/tf/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/Federico-Baldan/tf)](https://github.com/Federico-Baldan/tf/releases)
@@ -30,13 +31,17 @@ plan from `terraform show -json` instead of scraping text, and renders:
 - **Live activity view** — during refresh and apply, an active list of
   resources: yellow with a spinner while running, flashing green and
   disappearing when done. Errors stick in red.
-- **Progress headline** — progress bar, `done/total`, percent, active count,
+- **Progress headline** — percent, progress bar, `done/total`, active count,
   per-resource timing, and a naive ETA from the observed completion rate.
 - **Collapsible plan tree** — resources grouped into
   `＋ create / ～ update / ± replace / － destroy` (plus `↓ import`, `→ move`,
   `⊘ forget`, and `▶ invoke` for actions), collapsed to just names by
   default. Expand any resource for an attribute-level diff: `old → new`,
   `(known after apply)`, `(sensitive)`, and `# forces replacement` flags.
+  JSON inside a string (IAM policies, `jsonencode`) is diffed key by key,
+  and multi-line text (`user_data`, heredocs) line by line. Long values are
+  cut so the change stays in view. Long addresses are cut in the middle, so
+  the `for_each` or `count` key at the end stays visible.
   Output changes and detected drift get their own sections.
 - **Missing variables, asked for** — if a required variable has no value,
   `tf` prompts for it instead of failing, then re-runs the plan. Values go
@@ -46,6 +51,15 @@ plan from `terraform show -json` instead of scraping text, and renders:
 - **A real approval gate** — for `apply`/`destroy` the plan tree *is* the
   confirmation prompt. Review, then press `a` `y`. Destroys get a red
   warning with the count.
+- **Where it lands** — above the tree, a `target` line per cloud provider:
+  AWS profile, account, role and region (SSO profiles, role profiles and
+  aws-vault included), Azure subscription, GCP project, OCI profile and
+  tenancy. `tf` reads them in the order each provider uses (provider block
+  first, then environment variables and config files), offline, and never
+  prints a secret. A value set by an expression shows its source instead,
+  such as `from var.x`.
+- **Re-plan in place** — after editing a `.tf` file during review, press
+  `r` `y` to plan again with the same flags and variables.
 
 ## Install
 
@@ -96,6 +110,7 @@ like to live dangerously, though the whole point is that `tf` is shorter.
 | `e` / `c` | expand / collapse all |
 | `pgup`/`pgdn`, `g`/`G` | page, jump to top/bottom |
 | `a` then `y` | apply the plan |
+| `r` then `y` | re-run the plan (not for a saved plan file) |
 | `q` / `esc` | quit (prints the plan summary) |
 
 During a plan or apply, `q` or `ctrl-c` asks terraform to stop gracefully;
@@ -130,8 +145,9 @@ cd demo && terraform init && ../tf apply    # play with the demo stack
 vhs demo.tape         # re-record demo.gif (brew install vhs)
 ```
 
-The `demo/` stack uses only the builtin `terraform_data` resource, so it
-needs no providers, no network, and no cloud account.
+The `demo/` stack creates only the builtin `terraform_data` resource, so it
+needs no cloud account or credentials. It also declares an empty `aws`
+provider for the `target` line, which `terraform init` downloads.
 
 ## License
 

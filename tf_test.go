@@ -5,9 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -434,5 +439,432 @@ func TestStateFlagsReachApply(t *testing.T) {
 	}
 	if !o.noInput || !o.refreshOnly {
 		t.Errorf("noInput=%v refreshOnly=%v", o.noInput, o.refreshOnly)
+	}
+}
+
+func policyDoc(bucket string) string {
+	return `{"Version":"2012-10-17","Statement":[{"Sid":"ReadOnly","Effect":"Allow",` +
+		`"Principal":{"AWS":"arn:aws:iam::123456789012:root"},"Action":["s3:GetObject","s3:ListBucket"],` +
+		`"Resource":["arn:aws:s3:::` + bucket + `","arn:aws:s3:::` + bucket + `/*"]}]}`
+}
+
+// a JSON document held in a string (IAM policies, jsonencode) is diffed
+// inside, as terraform does: past the value cut-off both sides used to
+// print the same and the change was invisible
+func TestJSONStringDiffedInside(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before: map[string]any{"policy": policyDoc("logs-prod"), "name": "p"},
+		After:  map[string]any{"policy": policyDoc("logs-PUBLIC"), "name": "p"}})
+	want := []diffLine{
+		{sym: '~', key: "policy.Statement[0].Resource[0]", old: `"arn:aws:s3:::logs-prod"`, new: `"arn:aws:s3:::logs-PUBLIC"`},
+		{sym: '~', key: "policy.Statement[0].Resource[1]", old: `"arn:aws:s3:::logs-prod/*"`, new: `"arn:aws:s3:::logs-PUBLIC/*"`},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
+
+// numbers inside the document are printed as written, not via float64
+func TestJSONStringAddedKeyKeepsNumber(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before: map[string]any{"doc": `{"a":1}`},
+		After:  map[string]any{"doc": `{"a":1,"big":12345678901234567890}`}})
+	want := []diffLine{{sym: '+', key: "doc.big", new: "12345678901234567890"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
+
+// a new resource shows what its document grants, not a cut-off string
+func TestJSONStringOnCreate(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"create"},
+		After: map[string]any{"policy": `{"Effect":"Allow","Action":["s3:*"]}`}})
+	want := []diffLine{
+		{sym: '+', key: "policy.Action[0]", new: `"s3:*"`},
+		{sym: '+', key: "policy.Effect", new: `"Allow"`},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
+
+// same document, different formatting: say so instead of showing nothing
+func TestJSONStringWhitespaceOnly(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before: map[string]any{"policy": `{"a":1}`},
+		After:  map[string]any{"policy": "{\n  \"a\": 1\n}"}})
+	if len(got) != 1 || got[0].sym != '~' || !strings.Contains(got[0].text, "policy") || !strings.Contains(got[0].text, "whitespace") {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// a key inside the document is user data: a newline in it must not split the
+// row over two screen lines
+func TestJSONStringKeyStaysOnOneLine(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before: map[string]any{"doc": `{"a\nb":1}`}, After: map[string]any{"doc": `{"a\nb":2}`}})
+	if len(got) != 1 || strings.ContainsAny(got[0].key, "\n\r") {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// a sensitive document stays hidden: expanding it must not leak its contents
+func TestSensitiveJSONStringNotExpanded(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before:          map[string]any{"policy": policyDoc("SECRETOLD")},
+		After:           map[string]any{"policy": policyDoc("SECRETNEW")},
+		BeforeSensitive: map[string]any{"policy": true},
+		AfterSensitive:  map[string]any{"policy": true}})
+	if len(got) != 1 || got[0].key != "policy" || got[0].old != "(sensitive)" || got[0].new != "(sensitive)" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// a document change that forces replacement flags each line inside it
+func TestJSONStringForcesReplacement(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"delete", "create"},
+		Before: map[string]any{"policy": `{"a":1,"b":2}`}, After: map[string]any{"policy": `{"a":3,"b":4}`},
+		ReplacePaths: [][]any{{"policy"}}})
+	if len(got) != 2 || !got[0].forces || !got[1].forces {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// a plain string turning into JSON is one ordinary change line
+func TestStringBecomesJSON(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before: map[string]any{"v": "plain"}, After: map[string]any{"v": `{"a":1}`}})
+	if len(got) != 1 || got[0].key != "v" || got[0].old != `"plain"` {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// multi-line text (user_data, heredocs, yamlencode) shows the changed lines
+func TestMultilineStringDiffedByLine(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before: map[string]any{"user_data": "#!/bin/bash\napt-get update\napt-get install -y nginx=1.24\nsystemctl enable nginx\n"},
+		After:  map[string]any{"user_data": "#!/bin/bash\napt-get update\napt-get install -y nginx=1.26\nsystemctl enable nginx\necho done\n"}})
+	want := []diffLine{
+		{sym: '~', key: "user_data line 3", old: `"apt-get install -y nginx=1.24"`, new: `"apt-get install -y nginx=1.26"`},
+		{sym: '+', key: "user_data line 5", new: `"echo done"`},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
+
+func TestMultilineStringLineRemoved(t *testing.T) {
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before: map[string]any{"s": "a\nb\nc"}, After: map[string]any{"s": "a\nc"}})
+	want := []diffLine{{sym: '-', key: "s line 2", old: `"b"`}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+}
+
+// a long one-line value that differs past the cut-off is shown from just
+// before the first difference, so the two sides never print the same
+func TestLongStringChangeVisible(t *testing.T) {
+	long := strings.Repeat("x", 150)
+	got := diffResource(&ChangeRepr{Actions: []string{"update"},
+		Before: map[string]any{"v": long + "OLD"}, After: map[string]any{"v": long + "NEW"}})
+	if len(got) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	l := got[0]
+	if !strings.Contains(l.old, "OLD") || !strings.Contains(l.new, "NEW") ||
+		utf8.RuneCountInString(l.old) > maxDiffValueLen || utf8.RuneCountInString(l.new) > maxDiffValueLen {
+		t.Errorf("change not visible: old=%q new=%q", l.old, l.new)
+	}
+}
+
+// output changes get the same treatment as attributes
+func TestLongOutputChangeVisible(t *testing.T) {
+	long := strings.Repeat("y", 150)
+	m := model{plan: &Plan{OutputChanges: map[string]*ChangeRepr{
+		"o": {Actions: []string{"update"}, Before: long + "OLD", After: long + "NEW"}}}}
+	m.rebuildRows()
+	for _, r := range m.rows {
+		if r.kind == rowDetail && r.key == "o" {
+			if !strings.Contains(r.old, "OLD") || !strings.Contains(r.new, "NEW") {
+				t.Errorf("change not visible: old=%q new=%q", r.old, r.new)
+			}
+			return
+		}
+	}
+	t.Fatalf("no output row: %+v", m.rows)
+}
+
+// the screen cut must not hide the change either: on a narrow terminal each
+// side of "old → new" gets only a couple of dozen cells
+func TestRenderAttrKeepsChangeInView(t *testing.T) {
+	r := row{kind: rowDetail, keyW: 4, diffLine: diffLine{sym: '~', key: "role",
+		old: `"arn:aws:iam::123456789012:role/service-role/app-prod-role"`,
+		new: `"arn:aws:iam::123456789012:role/service-role/app-dev-role"`}}
+	s := model{}.renderAttr(r, 60)
+	if !strings.Contains(s, "prod") || !strings.Contains(s, "dev") {
+		t.Errorf("change not in view: %q", s)
+	}
+}
+
+// a path deep inside a JSON document is cut in its middle before the values
+// are: at 80 columns an IAM condition key pushed the row past the edge and
+// left four cells per value
+func TestLongJSONKeyKeepsValuesInView(t *testing.T) {
+	doc := func(org string) string {
+		return `{"Statement":[{"Effect":"Allow","Condition":{"StringEquals":{"aws:PrincipalOrgID":"` + org + `"}}}]}`
+	}
+	row := func(width int) string {
+		m := model{stage: stageReview, width: width, height: 20, cfg: config{sub: "plan"}, plan: &Plan{}}
+		m.nodes = []*node{{action: actUpdate, addr: "aws_s3_bucket_policy.b", expanded: true,
+			detail: diffResource(&ChangeRepr{Actions: []string{"update"},
+				Before: map[string]any{"policy": doc("o-abc123def4")}, After: map[string]any{"policy": doc("o-zzz999yyy8")}})}}
+		m.rebuildRows()
+		for i, r := range m.rows {
+			if r.kind == rowDetail {
+				s := m.renderRow(i)
+				if w := lipgloss.Width(s); w > width {
+					t.Errorf("row is %d cells, wider than the %d-cell terminal: %q", w, width, s)
+				}
+				return s
+			}
+		}
+		t.Fatal("no detail row")
+		return ""
+	}
+	s := row(80)
+	for _, want := range []string{"o-abc123def4", "o-zzz999yyy8", "policy.Statement", "PrincipalOrgID"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("%q not in %q", want, s)
+		}
+	}
+	// with room for everything, the key stays whole
+	if s := row(120); !strings.Contains(s, "policy.Statement[0].Condition.StringEquals.aws:PrincipalOrgID") {
+		t.Errorf("key cut although the row fits: %q", s)
+	}
+}
+
+// two sides that print the same (a sensitive value that changed) have no
+// difference to bring into view: cutting their start showed "…ve) → …ve)"
+func TestRenderAttrSameTextKeepsStart(t *testing.T) {
+	sgr := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	r := row{kind: rowDetail, keyW: 25, diffLine: diffLine{sym: '~', key: "master_password_secret_ar",
+		old: "(sensitive)", new: "(sensitive)"}}
+	if s := sgr.ReplaceAllString(model{}.renderAttr(r, 50), ""); strings.Count(s, "(sensiti") != 2 {
+		t.Errorf("sensitive marker cut from the start: %q", s)
+	}
+}
+
+// r asks before re-running the plan: a stray key must not throw the review away
+func TestReplanAsksFirst(t *testing.T) {
+	m := model{stage: stageReview, width: 100, height: 20, cfg: config{sub: "apply"}, plan: &Plan{}}
+	next, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	got := next.(model)
+	if got.stage != stageReview || !got.replanAsk || cmd != nil {
+		t.Fatalf("r alone: stage=%v replanAsk=%v cmd=%v", got.stage, got.replanAsk, cmd != nil)
+	}
+	if out := got.viewReview(); !strings.Contains(out, "Re-run the plan?") {
+		t.Errorf("no confirmation shown:\n%s", out)
+	}
+	for _, k := range []tea.KeyMsg{{Type: tea.KeyEnter}, {Type: tea.KeyRunes, Runes: []rune("n")}, {Type: tea.KeyRunes, Runes: []rune("r")}} {
+		next, cmd := got.handleKey(k)
+		if c := next.(model); c.stage != stageReview || c.replanAsk || cmd != nil {
+			t.Errorf("%q must cancel: stage=%v replanAsk=%v", k.String(), c.stage, c.replanAsk)
+		}
+	}
+}
+
+// the terminal cuts what passes its right edge, so the keys to answer the
+// re-plan question come before the explanation
+func TestReplanPromptKeysInView(t *testing.T) {
+	sgr := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	m := model{stage: stageReview, width: 60, height: 20, cfg: config{sub: "apply"}, plan: &Plan{}, replanAsk: true}
+	out := m.viewReview()
+	footer := sgr.ReplaceAllString(out[strings.LastIndex(out, "\n")+1:], "")
+	i := strings.Index(footer, "yes / no")
+	if i < 0 || lipgloss.Width(footer[:i+len("yes / no")]) > m.width {
+		t.Errorf("yes / no not within %d cells: %q", m.width, footer)
+	}
+}
+
+// r then y plans again with the same flags and the variables typed earlier
+func TestReplanConfirmed(t *testing.T) {
+	m := model{stage: stageReview, cfg: config{sub: "plan"}, plan: &Plan{}, replanAsk: true,
+		nodes: []*node{{addr: "a"}}, rows: []row{{kind: rowNode}}, cursor: 3, offset: 2,
+		vars: []string{"TF_VAR_x=1"}, cloud: []string{"AWS prod"}, diags: []*Diagnostic{{Severity: "warning"}},
+		events: make(chan tea.Msg, 1), proc: &procHolder{}}
+	next, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	got := next.(model)
+	if got.stage != stagePlanning || cmd == nil || got.replanAsk {
+		t.Fatalf("stage=%v cmd=%v replanAsk=%v", got.stage, cmd != nil, got.replanAsk)
+	}
+	if got.plan != nil || got.nodes != nil || got.rows != nil || got.cursor != 0 || got.offset != 0 || got.diags != nil || got.cloud != nil {
+		t.Errorf("old review state kept: %+v", got)
+	}
+	if !reflect.DeepEqual(got.vars, []string{"TF_VAR_x=1"}) {
+		t.Errorf("typed variables lost: %v", got.vars)
+	}
+}
+
+// a saved plan file given to apply can't be re-planned
+func TestNoReplanForSavedPlan(t *testing.T) {
+	m := model{stage: stageReview, width: 100, height: 20, cfg: config{sub: "apply", skipPlan: true}, plan: &Plan{}}
+	next, _ := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	if got := next.(model); got.replanAsk {
+		t.Error("offered to re-plan a saved plan file")
+	}
+	if strings.Contains(m.viewReview(), "re-plan") {
+		t.Error("footer offers re-plan for a saved plan file")
+	}
+}
+
+// long addresses are cut in the middle: what tells two instances apart is
+// usually the for_each key at the end, and cutting the end made one route
+// table association per AZ look the same at 80 columns
+func TestLongAddressKeepsItsEnd(t *testing.T) {
+	m := model{stage: stageReview, width: 80, height: 20, cfg: config{sub: "plan"}, plan: &Plan{}}
+	zones := []string{"eu-west-1a", "eu-west-1b"}
+	for _, z := range zones {
+		m.nodes = append(m.nodes, &node{action: actCreate,
+			addr: `module.network.module.private_subnets.aws_route_table_association.this["` + z + `"]`})
+	}
+	m.rebuildRows()
+	var shown []string
+	for i, r := range m.rows {
+		if r.kind != rowNode {
+			continue
+		}
+		s := m.renderRow(i)
+		if w := lipgloss.Width(s); w > m.width {
+			t.Errorf("row is %d cells, wider than the %d-cell terminal: %q", w, m.width, s)
+		}
+		shown = append(shown, s)
+	}
+	if len(shown) != 2 || shown[0] == shown[1] {
+		t.Fatalf("the two associations look the same: %q", shown)
+	}
+	for i, z := range zones {
+		for _, want := range []string{"module.network.module", `["` + z + `"]`} {
+			if !strings.Contains(shown[i], want) {
+				t.Errorf("%q not in %q", want, shown[i])
+			}
+		}
+	}
+}
+
+func TestTruncMiddle(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"abcdef", 6, "abcdef"}, // fits
+		{"abcdef", 4, "a…ef"},   // the end gets the odd cell
+		{"abcdef", 1, "…"},
+		{"abcdef", 0, ""},
+		{"äöüßéè", 5, "äö…éè"}, // runes, not bytes
+	} {
+		if got := truncMiddle(c.in, c.n); got != c.want {
+			t.Errorf("truncMiddle(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
+		}
+	}
+}
+
+// the cursor row is the one colour not taken from the terminal's palette, so
+// it must follow the background: a fixed dark grey made the selected address
+// dark text on dark grey on light themes (1.2:1 on One Half Light)
+func TestCursorFollowsBackground(t *testing.T) {
+	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
+	defer lipgloss.SetHasDarkBackground(lipgloss.HasDarkBackground())
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	for _, c := range []struct {
+		dark      bool
+		row, note string // 256-colour SGR codes
+	}{
+		{true, "48;5;236", "38;5;247"},
+		{false, "48;5;255", "38;5;241"},
+	} {
+		lipgloss.SetHasDarkBackground(c.dark)
+		if got := stCursor.Render("x"); !strings.Contains(got, c.row) {
+			t.Errorf("dark=%v: cursor row %q, want %s", c.dark, got, c.row)
+		}
+		if got := stCursorNote.Render("x"); !strings.Contains(got, c.row) || !strings.Contains(got, c.note) {
+			t.Errorf("dark=%v: cursor note %q, want %s and %s", c.dark, got, c.row, c.note)
+		}
+	}
+}
+
+// the progress line is a ratatui-style line gauge: the percent first, padded
+// so the bar never shifts, then a thick done part and a thin rest. As in
+// tqdm the bar has the same one-space margin on both sides, and as in Rich's
+// MofNCompleteColumn the done count is padded to the total's width.
+func TestProgressLineGauge(t *testing.T) {
+	sgr := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	for _, c := range []struct {
+		done, total int
+		pct         string
+		thick, thin int
+		count       string
+	}{
+		{0, 9, "  0% ", 0, 24, "0/9"},
+		{4, 9, " 44% ", 10, 14, "4/9"},
+		{9, 9, "100% ", 24, 0, "9/9"},
+		{4, 10, " 40% ", 9, 15, " 4/10"},
+		{10, 10, "100% ", 24, 0, "10/10"},
+	} {
+		m := model{stage: stageApplying, cfg: config{sub: "apply"}, total: c.total, completed: c.done, tasks: map[string]*task{}}
+		line := sgr.ReplaceAllString(m.progressLine(time.Second), "")
+		want := c.pct + strings.Repeat("━", c.thick) + strings.Repeat("─", c.thin) + " " + c.count
+		rest, ok := strings.CutPrefix(line, want)
+		if !ok || rest != "" && !strings.HasPrefix(rest, "  ") {
+			t.Errorf("%d/%d: got %q, want it to start with %q", c.done, c.total, line, want)
+		}
+		if strings.Count(line, "%") != 1 {
+			t.Errorf("%d/%d: percent shown twice: %q", c.done, c.total, line)
+		}
+	}
+}
+
+// a finished apply holds its full bar on screen for a moment: quitting on
+// terraform's exit meant 100% was never drawn (the demo stopped at 8/9)
+func TestFinishedApplyShowsFullBar(t *testing.T) {
+	m := model{stage: stageApplying, cfg: config{sub: "apply"}, total: 9, completed: 9,
+		tasks: map[string]*task{}, startedAt: time.Now(), width: 80, height: 20}
+	next, cmd := m.handleExit(exitMsg{phase: "apply", code: 0})
+	got := next.(model)
+	if v := got.View(); !strings.Contains(v, "9/9") || !strings.Contains(v, "100%") {
+		t.Fatalf("finished apply not shown full:\n%s", v)
+	}
+	if len(got.final) == 0 {
+		t.Error("summary lost")
+	}
+	msg := cmd() // waits out the hold
+	if _, ok := msg.(tea.QuitMsg); ok {
+		t.Fatal("quit without showing the finished bar")
+	}
+	next, cmd = got.Update(msg)
+	if _, ok := cmd().(tea.QuitMsg); !ok || !next.(model).quitting {
+		t.Error("did not quit after the hold")
+	}
+}
+
+// a failed apply still exits at once: its errors are what matters
+func TestFailedApplyQuitsAtOnce(t *testing.T) {
+	m := model{stage: stageApplying, cfg: config{sub: "apply"}, total: 9, completed: 3, failed: 1,
+		tasks: map[string]*task{}, startedAt: time.Now()}
+	if _, cmd := m.handleExit(exitMsg{phase: "apply", code: 1}); cmd == nil {
+		t.Fatal("no command")
+	} else if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Error("failed apply did not quit at once")
+	}
+}
+
+// a key during the hold leaves at once; terraform has exited, so there is
+// nothing to interrupt
+func TestKeyDuringFinishQuits(t *testing.T) {
+	m := model{stage: stageApplying, finished: true, cfg: config{sub: "apply"}, tasks: map[string]*task{}}
+	next, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	if _, ok := cmd().(tea.QuitMsg); !ok || !next.(model).quitting || next.(model).interrupted {
+		t.Error("q during the hold should just quit")
 	}
 }

@@ -1,0 +1,13 @@
+# Fake AWS profile for demo.tape. It only feeds tf's target line: the demo
+# has no AWS resources, so terraform never configures the provider or signs
+# in. Nothing here is real: the session name and start URL are the
+# placeholders from the AWS CLI documentation.
+[profile prod]
+sso_session = my-sso
+sso_account_id = 123456789012
+sso_role_name = AdministratorAccess
+region = eu-west-1
+
+[sso-session my-sso]
+sso_region = eu-west-1
+sso_start_url = https://my-sso-portal.awsapps.com/start

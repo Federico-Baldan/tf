@@ -11,10 +11,15 @@ var (
 	stDim     = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	stBold    = lipgloss.NewStyle().Bold(true)
 	stSection = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("4"))
-	stCursor  = lipgloss.NewStyle().Background(lipgloss.Color("236"))
-	// note text on the highlighted row: dim, but on the cursor background
-	stCursorNote = lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Background(lipgloss.Color("236"))
+	// The cursor row is the one colour not taken from the terminal's palette,
+	// so it follows the background: a fixed dark grey made the selected
+	// address dark text on dark grey on light themes.
+	stCursor = lipgloss.NewStyle().Background(cursorBg)
+	// note text on the highlighted row: dimmer than the address, still 4.5:1
+	stCursorNote = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "241", Dark: "247"}).Background(cursorBg)
 	stRedBold    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1"))
+
+	cursorBg = lipgloss.AdaptiveColor{Light: "255", Dark: "236"}
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}

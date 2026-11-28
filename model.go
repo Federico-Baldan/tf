@@ -48,6 +48,12 @@ type task struct {
 
 const doneLinger = 1500 * time.Millisecond
 
+// finishHold keeps a successful apply's full bar on screen before tf exits:
+// quitting on terraform's exit meant the last frames (100%) were never drawn.
+const finishHold = 600 * time.Millisecond
+
+type finishMsg struct{}
+
 type config struct {
 	tfBin    string
 	sub      string // plan | apply | destroy
@@ -138,6 +144,10 @@ type model struct {
 	cursor  int
 	offset  int
 	confirm bool
+	cloud   []string // where the providers act: profile/account/region per cloud
+
+	replanAsk bool // r pressed: waiting for y to plan again
+	finished  bool // apply succeeded: the full bar stays up for finishHold
 
 	// lifecycle
 	interrupted bool
@@ -237,6 +247,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case exitMsg:
 		return m.handleExit(msg)
 
+	case finishMsg:
+		m.stage, m.quitting = stageDone, true
+		return m, tea.Quit
+
 	case showMsg:
 		return m.handleShow(msg)
 
@@ -264,8 +278,6 @@ func (m *model) handleEvent(ev *Event) {
 			if action == "" {
 				if strings.HasPrefix(ev.Type, "refresh") {
 					action = "refresh"
-				} else if strings.HasPrefix(ev.Type, "provision") {
-					action = "provision"
 				}
 			}
 			if strings.HasPrefix(ev.Type, "provision") {
@@ -385,6 +397,10 @@ func (m model) handleExit(msg exitMsg) (tea.Model, tea.Cmd) {
 		}
 		m.appendStartErr(msg.err)
 		m.appendDiagRecap()
+		if msg.code == 0 {
+			m.stage, m.quitting, m.finished = stageApplying, false, true
+			return m, tea.Tick(finishHold, func(time.Time) tea.Msg { return finishMsg{} })
+		}
 		return m, tea.Quit
 	}
 	return m, nil
@@ -410,6 +426,8 @@ func (m model) handleShow(msg showMsg) (tea.Model, tea.Cmd) {
 	m.plan = msg.plan
 	m.counts = countPlan(msg.plan)
 	m.buildTree()
+	home, _ := os.UserHomeDir()
+	m.cloud = cloudContext(m.plan, os.Getenv, home)
 
 	outputChanges := 0
 	for _, ch := range m.plan.OutputChanges {
@@ -590,7 +608,13 @@ func (m *model) rebuildRows() {
 					sym = '-'
 				}
 				oldStr, newStr := renderVal(ch.Before), renderVal(ch.After)
-				if u := truePaths(ch.AfterUnknown); u[""] {
+				sensB, _ := ch.BeforeSensitive.(bool)
+				sensA, _ := ch.AfterSensitive.(bool)
+				u := truePaths(ch.AfterUnknown)
+				if sym == '~' && !sensB && !sensA && len(u) == 0 {
+					oldStr, newStr = renderChanged(ch.Before, ch.After)
+				}
+				if u[""] {
 					newStr = "(known after apply)"
 				} else if len(u) > 0 {
 					newStr += " (partly known after apply)"
@@ -648,7 +672,7 @@ func prettifyReason(r string) string {
 }
 
 func (m *model) bodyHeight() int {
-	return max(m.height-5, 3)
+	return max(m.height-5-len(m.targetLines()), 3) // target lines sit under the header
 }
 
 func (m *model) clampScroll() {
@@ -711,6 +735,11 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	key := k.String()
 
+	if m.finished { // terraform is done: any key just leaves
+		m.stage, m.quitting = stageDone, true
+		return m, tea.Quit
+	}
+
 	// interrupt handling for running stages
 	if key == "ctrl+c" || (key == "q" && m.stage != stageReview) {
 		switch m.stage {
@@ -741,6 +770,13 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	}
+	if m.replanAsk { // only y re-plans; any other key keeps the review
+		m.replanAsk = false
+		if key == "y" || key == "Y" {
+			return m.replan()
+		}
+		return m, nil
+	}
 
 	switch key {
 	case "q", "esc":
@@ -770,8 +806,26 @@ func (m model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.setAllExpanded(false)
 	case "a":
 		m.confirm = true
+	case "r":
+		if !m.cfg.skipPlan { // a saved plan file is fixed: nothing to re-run
+			m.replanAsk = true
+		}
 	}
 	return m, nil
+}
+
+// replan runs the plan again with the same flags and the variables typed
+// earlier, so edits made to the .tf files while reviewing show up. It
+// replaces the plan file like a second `terraform plan -out` would.
+func (m model) replan() (tea.Model, tea.Cmd) {
+	m.stage = stagePlanning
+	m.plan, m.counts, m.nodes, m.rows, m.cloud = nil, planCounts{}, nil, nil, nil
+	m.cursor, m.offset = 0, 0
+	m.diags, m.tasks, m.order = nil, map[string]*task{}, nil
+	m.refreshed, m.plannedSeen = 0, 0
+	m.startedAt = time.Now()
+	// the tick chain stopped at the review, so restart it for the spinner
+	return m, tea.Batch(m.startPlanCmd(), waitFor(m.events), tickCmd())
 }
 
 // ---- required-variable prompt ----

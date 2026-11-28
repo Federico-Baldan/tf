@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,7 +51,11 @@ func (m model) viewProgress(applying bool) string {
 		title += " (interrupting — press again to force)"
 	}
 
-	b.WriteString("\n " + m.spinner() + " " + stBold.Render(title) + "  " + stDim.Render(fmtDur(elapsed)) + "\n")
+	mark := m.spinner()
+	if m.finished {
+		mark, title = stGreen.Render("✓"), "Done"
+	}
+	b.WriteString("\n " + mark + " " + stBold.Render(title) + "  " + stDim.Render(fmtDur(elapsed)) + "\n")
 
 	if applying {
 		b.WriteString(" " + m.progressLine(elapsed) + "\n")
@@ -100,7 +105,7 @@ func (m model) viewProgress(applying bool) string {
 			if t.elapsed > 0 {
 				dur = stDim.Render(fmtDur(time.Duration(t.elapsed * float64(time.Second))))
 			}
-			b.WriteString(fmt.Sprintf("   %s %s %s %s\n", stGreen.Render("✓"), g, stGreen.Render(name), dur))
+			fmt.Fprintf(&b, "   %s %s %s %s\n", stGreen.Render("✓"), g, stGreen.Render(name), dur)
 		}
 	}
 	if hidden > 0 {
@@ -125,13 +130,15 @@ func (m model) progressLine(elapsed time.Duration) string {
 	done := m.completed + m.failed
 	barW := 24
 	filled := min(done*barW/total, barW)
-	bar := stGreen.Render(strings.Repeat("█", filled)) + stDim.Render(strings.Repeat("░", barW-filled))
+	// a line gauge as in ratatui: the percent first, padded so the bar never
+	// moves, then a thick done part and a thin rest, which still reads
+	// without colour (a dotted rest read as a broken bar)
+	bar := stGreen.Render(strings.Repeat("━", filled)) + stDim.Render(strings.Repeat("─", barW-filled))
 
-	pct := done * 100 / total
+	// the bar gets one space on each side, as in tqdm, and the done count is
+	// padded to the total's width, as in Rich, so neither label moves
 	parts := []string{
-		bar,
-		fmt.Sprintf("%d/%d", done, m.total),
-		fmt.Sprintf("%d%%", pct),
+		fmt.Sprintf("%3d%% %s %*d/%d", done*100/total, bar, len(fmt.Sprint(total)), done, total),
 	}
 	running := 0
 	for _, t := range m.tasks {
@@ -161,7 +168,7 @@ func (m model) viewFailures(nameW int) string {
 		if t.status != taskFailed {
 			continue
 		}
-		b.WriteString(fmt.Sprintf("   %s %s %s\n", stRedBold.Render("✗"), stRed.Render(shorten(addr, nameW)), stDim.Render("failed")))
+		fmt.Fprintf(&b, "   %s %s %s\n", stRedBold.Render("✗"), stRed.Render(shorten(addr, nameW)), stDim.Render("failed"))
 	}
 	return b.String()
 }
@@ -265,7 +272,16 @@ func (m model) viewReview() string {
 			header += "  " + stYellow.Render(fmt.Sprintf("⚠ %d", warns))
 		}
 	}
-	b.WriteString("\n" + header + "\n " + stDim.Render(strings.Repeat("─", max(m.width-2, 1))) + "\n")
+	b.WriteString("\n" + header + "\n")
+	// where an apply would land, kept in view while the tree scrolls
+	for i, t := range m.targetLines() {
+		label := "       "
+		if i == 0 {
+			label = "target "
+		}
+		b.WriteString(" " + stDim.Render(label) + stCyan.Render(truncRunes(t, max(m.width-9, 10))) + "\n")
+	}
+	b.WriteString(" " + stDim.Render(strings.Repeat("─", max(m.width-2, 1))) + "\n")
 
 	h := m.bodyHeight()
 	end := min(m.offset+h, len(m.rows))
@@ -287,12 +303,20 @@ func (m model) viewReview() string {
 			style = stRedBold
 		}
 		footer = " " + style.Render(prompt) + stBold.Render("  y") + stDim.Render("es / ") + stBold.Render("n") + stDim.Render("o")
+	} else if m.replanAsk {
+		// the keys first: a narrow terminal cuts the explanation, not them
+		footer = " " + stYellow.Render("Re-run the plan?") + stBold.Render("  y") + stDim.Render("es / ") + stBold.Render("n") + stDim.Render("o") +
+			stDim.Render("  same flags and variables, reads the .tf files again")
 	} else {
 		scroll := ""
 		if len(m.rows) > h {
 			scroll = fmt.Sprintf(" %d/%d ", m.cursor+1, len(m.rows))
 		}
-		footer = " " + hint("↑↓", "move") + "  " + hint("⏎", "expand") + "  " + hint("e/c", "all") + "  " + hint("a", "apply") + "  " + hint("q", "quit") + stDim.Render(scroll)
+		replan := ""
+		if !m.cfg.skipPlan {
+			replan = "  " + hint("r", "re-plan")
+		}
+		footer = " " + hint("↑↓", "move") + "  " + hint("⏎", "expand") + "  " + hint("e/c", "all") + "  " + hint("a", "apply") + replan + "  " + hint("q", "quit") + stDim.Render(scroll)
 	}
 	b.WriteString(footer)
 	return b.String()
@@ -317,7 +341,7 @@ func (m model) renderRow(i int) string {
 		return " " + style.Render(r.text)
 	case rowNode:
 		glyph, style := actionGlyph(r.action)
-		text := truncRunes(r.text, w)
+		text := truncMiddle(r.text, w) // the end tells instances apart
 		note := ""
 		if rest := w - len([]rune(text)); r.note != "" && rest >= 12 {
 			note = "  (" + truncRunes(r.note, rest-5) + ")"
@@ -353,20 +377,41 @@ func (m model) renderRow(i int) string {
 	return ""
 }
 
+// maxTargetLines caps the target lines above the tree; past it the rest
+// are counted on the last line.
+const maxTargetLines = 4
+
+// targetLines is one line per cloud target, so none is cut off the edge.
+func (m model) targetLines() []string {
+	if len(m.cloud) <= maxTargetLines {
+		return m.cloud
+	}
+	shown := slices.Clone(m.cloud[:maxTargetLines-1])
+	return append(shown, fmt.Sprintf("+%d more", len(m.cloud)-len(shown)))
+}
+
 // renderAttr draws "key: old → new" with the key column aligned and the old
 // and new values coloured, fitting avail cells.
 func (m model) renderAttr(r row, avail int) string {
-	kw := max(r.keyW, len([]rune(r.key)))
+	// a key past the column (a path deep in a JSON document) gives up its
+	// middle when the values would not fit beside it: they hold the change
+	need := len([]rune(r.old)) + len([]rune(r.new)) // one is empty for + and -
+	if r.sym == '~' {
+		need += 3 // " → "
+	}
+	kw := min(max(r.keyW, len([]rune(r.key))), max(r.keyW, avail/2, avail-2-need))
+	k := truncMiddle(r.key, kw)
 	// colon hugs the key; the padding after it aligns the values
-	key := r.key + stDim.Render(":") + strings.Repeat(" ", kw-len([]rune(r.key))+1)
+	key := k + stDim.Render(":") + strings.Repeat(" ", kw-len([]rune(k))+1)
 	budget := max(avail-kw-2, 8)
 	if r.sym == '~' {
 		budget = max(budget-3, 8)
 		// shrink only what doesn't fit, and never starve the shorter side
 		ol, nl := len([]rune(r.old)), len([]rune(r.new))
 		ol = min(ol, max(budget/2, budget-nl))
-		nl = min(nl, budget-ol)
-		return key + valStyle(r.old, stRed).Render(truncRunes(r.old, ol)) + stDim.Render(" → ") + valStyle(r.new, stGreen).Render(truncRunes(r.new, max(nl, 4)))
+		nl = max(min(nl, budget-ol), 4)
+		o, n := focus(r.old, r.new, ol, nl) // where they differ, not their shared start
+		return key + valStyle(r.old, stRed).Render(truncRunes(o, ol)) + stDim.Render(" → ") + valStyle(r.new, stGreen).Render(truncRunes(n, nl))
 	}
 	if r.sym == '-' {
 		return key + valStyle(r.old, stRed).Render(truncRunes(r.old, budget))

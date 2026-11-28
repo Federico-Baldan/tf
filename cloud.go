@@ -254,25 +254,31 @@ func awsConfigFiles(x map[string]any, getenv func(string) string, home string) [
 }
 
 // awsProfile merges a profile's settings across the config files, later
-// files winning. The default profile is [default] (or [profile default]),
-// any other [profile name].
+// files winning. The default profile is [default] or [profile default]; as
+// in the SDK (loadIniFiles, then renameProfileSection) the files are merged
+// first and then [profile default], when there is one, replaces [default]
+// whole instead of being merged into it. Any other profile is [profile name].
 func awsProfile(files []string, name string) map[string]string {
-	out := map[string]string{}
+	merged := map[string]map[string]string{}
 	for _, f := range files {
 		data, err := os.ReadFile(f)
 		if err != nil {
 			continue
 		}
-		secs := iniSections(data)
-		names := []string{"profile " + name}
-		if name == "default" {
-			names = []string{"default", "profile default"}
-		}
-		for _, n := range names {
-			maps.Copy(out, secs[n])
+		for n, kv := range iniSections(data) {
+			if merged[n] == nil {
+				merged[n] = map[string]string{}
+			}
+			maps.Copy(merged[n], kv)
 		}
 	}
-	return out
+	if out, ok := merged["profile "+name]; ok {
+		return out
+	}
+	if name == "default" && merged["default"] != nil {
+		return merged["default"]
+	}
+	return map[string]string{}
 }
 
 // arnAccountRole splits arn:aws:iam::123456789012:role/path/Name into the

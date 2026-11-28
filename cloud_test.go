@@ -191,6 +191,35 @@ func TestCloudContextAWSNoConfigFile(t *testing.T) {
 	}
 }
 
+// The SDK merges the config files first, then [profile default] replaces
+// [default] whole (aws-sdk-go-v2 config/shared_config.go, loadIniFiles then
+// processConfigSections/renameProfileSection): a key only [default] has is
+// dropped, it is not merged in.
+func TestCloudContextAWSProfileDefaultReplacesDefault(t *testing.T) {
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, ".aws", "config"),
+		"[default]\nregion = eu-west-1\nsso_account_id = 111111111111\n\n[profile default]\nsso_account_id = 222222222222\nsso_role_name = Admin\n")
+	got := cloudContext(planWithProviders(t, awsProvider), envOf(nil), home)
+	if want := []string{"AWS default · 222222222222 · Admin"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("one file: got %q, want %q", got, want)
+	}
+	// across files too: a later file's [default] doesn't beat an earlier [profile default]
+	writeFile(t, filepath.Join(home, "a.conf"), "[profile default]\nregion = eu-south-1\n")
+	writeFile(t, filepath.Join(home, "b.conf"), "[default]\nregion = us-east-1\nsso_account_id = 111111111111\n")
+	p := planWithProviders(t, `{"aws":{"name":"aws","full_name":"registry.terraform.io/hashicorp/aws","expressions":{"shared_config_files":{"constant_value":["~/a.conf","~/b.conf"]}}}}`)
+	got = cloudContext(p, envOf(nil), home)
+	if want := []string{"AWS default · eu-south-1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("two files: got %q, want %q", got, want)
+	}
+	// [default] alone, split over two files, is still merged key by key
+	writeFile(t, filepath.Join(home, "c.conf"), "[default]\nsso_account_id = 333333333333\n")
+	p = planWithProviders(t, `{"aws":{"name":"aws","full_name":"registry.terraform.io/hashicorp/aws","expressions":{"shared_config_files":{"constant_value":["~/b.conf","~/c.conf"]}}}}`)
+	got = cloudContext(p, envOf(nil), home)
+	if want := []string{"AWS default · 333333333333 · us-east-1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("[default] over two files: got %q, want %q", got, want)
+	}
+}
+
 const azureProvider = `{"azurerm":{"name":"azurerm","full_name":"registry.terraform.io/hashicorp/azurerm"}}`
 
 // azureProfile.json as the Azure CLI writes it: UTF-8 with a byte order mark

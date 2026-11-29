@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -67,11 +68,11 @@ func (m model) viewProgress(applying bool) string {
 		if m.plannedSeen > 0 {
 			info = append(info, stYellow.Render(fmt.Sprintf("%d changes detected", m.plannedSeen)))
 		}
+		text := stDim.Render("refreshing state…")
 		if len(info) > 0 {
-			b.WriteString(" " + stDim.Render(strings.Join(info, " • ")) + "\n")
-		} else {
-			b.WriteString(" " + stDim.Render("refreshing state…") + "\n")
+			text = stDim.Render(strings.Join(info, " • "))
 		}
+		b.WriteString(gaugeIndent + m.slider() + "  " + text + "\n")
 	}
 	b.WriteString("\n")
 
@@ -122,23 +123,96 @@ func (m model) viewProgress(applying bool) string {
 	return b.String()
 }
 
+const (
+	barW        = 24
+	gaugeIndent = "      " // " 100% ": bars without a percent start in the same column
+	stallAfter  = 3 * time.Second
+	tickEvery   = 120 * time.Millisecond // one frame: the redraw tick
+)
+
+// sweep returns the cells [lo, hi) lit by the highlight that crosses the
+// bar once no resource has finished for stallAfter, so a long create (a
+// database, a cluster) does not look frozen. It moves right to left, against
+// the progress, and slows as the bar fills: Harrison et al., "Faster
+// Progress Bars" (CHI 2010) found backwards ribbing that decelerates makes
+// a bar feel fastest; their ribbing ran all the time, here it shows only
+// during a stall. Speeds are 3, 2 then 1 cells per frame, with a pause
+// of 4 frames between passes.
+func sweep(stall time.Duration, done, total int) (lo, hi int) {
+	if stall < stallAfter || total <= 0 {
+		return -1, -1
+	}
+	speed := 1
+	switch {
+	case done*3 < total:
+		speed = 3
+	case done*3 < total*2:
+		speed = 2
+	}
+	const band, pause = 2, 4
+	travel := (barW+band+speed-1)/speed - 1 // frames with at least one cell lit
+	k := int((stall-stallAfter)/tickEvery) % (travel + pause)
+	if k >= travel {
+		return -1, -1
+	}
+	pos := barW - (k+1)*speed
+	return max(pos, 0), min(pos+band, barW)
+}
+
+// slider is an indeterminate bar for when the total is unknown (planning,
+// import/move-only applies): an 8-cell cyan run crosses a dim track in 11
+// frames (1.3 s) with ease-in-out, like an indeterminate linear progress bar.
+func (m model) slider() string {
+	const run, cycle = 8, 11
+	p := float64(m.spin%cycle) / (cycle - 1)
+	e := 2 * p * p
+	if p >= 0.5 {
+		e = 1 - (2-2*p)*(2-2*p)/2
+	}
+	x := int(math.Round(-run + float64(barW+run)*e))
+	lo, hi := max(x, 0), min(x+run, barW)
+	if hi <= lo {
+		return stDim.Render(strings.Repeat("─", barW))
+	}
+	return stDim.Render(strings.Repeat("─", lo)) + stCyan.Render(strings.Repeat("━", hi-lo)) + stDim.Render(strings.Repeat("─", barW-hi))
+}
+
 func (m model) progressLine(elapsed time.Duration) string {
-	if m.total == 0 {
-		return stDim.Render("updating state…") // import/move only: terraform emits no per-resource events
+	if m.total == 0 { // import/move only: terraform emits no per-resource events
+		if m.finished {
+			return strings.Repeat(" ", len(gaugeIndent)-1) + stGreen.Render(strings.Repeat("━", barW)) + "  " + stDim.Render("state updated")
+		}
+		return strings.Repeat(" ", len(gaugeIndent)-1) + m.slider() + "  " + stDim.Render("updating state…")
 	}
 	total := m.total
 	done := m.completed + m.failed
-	barW := 24
 	filled := min(done*barW/total, barW)
 	// a line gauge as in ratatui: the percent first, padded so the bar never
 	// moves, then a thick done part and a thin rest, which still reads
 	// without colour (a dotted rest read as a broken bar)
-	bar := stGreen.Render(strings.Repeat("━", filled)) + stDim.Render(strings.Repeat("─", barW-filled))
+	lo, hi := -1, -1
+	if !m.finished {
+		lo, hi = sweep(time.Since(m.lastDone), done, total)
+	}
+	var bar strings.Builder
+	for i := range barW {
+		lit := i >= lo && i < hi
+		switch {
+		case i < filled && lit:
+			bar.WriteString(stBold.Render("━"))
+		case i < filled:
+			bar.WriteString(stGreen.Render("━"))
+		case lit:
+			bar.WriteString("─")
+		default:
+			bar.WriteString(stDim.Render("─"))
+		}
+	}
 
 	// the bar gets one space on each side, as in tqdm, and the done count is
 	// padded to the total's width, as in Rich, so neither label moves
 	parts := []string{
-		fmt.Sprintf("%3d%% %s %*d/%d", done*100/total, bar, len(fmt.Sprint(total)), done, total),
+		fmt.Sprintf("%3d%% %s %*d/%d", done*100/total, bar.String(), len(fmt.Sprint(total)), done, total),
 	}
 	running := 0
 	for _, t := range m.tasks {

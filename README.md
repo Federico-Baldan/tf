@@ -33,6 +33,10 @@ plan from `terraform show -json` instead of scraping text, and renders:
   disappearing when done. Errors stick in red.
 - **Progress headline** — percent, progress bar, `done/total`, active count,
   per-resource timing, and a naive ETA from the observed completion rate.
+  When no resource has finished or failed for 3 seconds, a highlight sweeps
+  the bar right to left, so a slow resource doesn't look frozen. While
+  planning, or in an apply that only imports or moves, there is no total
+  yet, so a moving track stands in for the bar.
 - **Collapsible plan tree** — resources grouped into
   `＋ create / ～ update / ± replace / － destroy` (plus `↓ import`, `→ move`,
   `⊘ forget`, and `▶ invoke` for actions), collapsed to just names by

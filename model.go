@@ -125,6 +125,7 @@ type model struct {
 	total       int // apply only: planned change count
 	refreshed   int
 	plannedSeen int
+	lastDone    time.Time // apply: start, or the latest resource that finished or failed
 	diags       []*Diagnostic
 	carried     []*Diagnostic // plan-phase warnings kept for the final recap
 	summary     *ChangeSummary
@@ -176,7 +177,7 @@ func newModel(cfg config) model {
 }
 
 func tickCmd() tea.Cmd {
-	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} })
+	return tea.Tick(tickEvery, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
 func (m model) Init() tea.Cmd {
@@ -307,6 +308,7 @@ func (m *model) handleEvent(ev *Event) {
 			}
 			if ev.Type == "apply_complete" && m.stage == stageApplying {
 				m.completed++
+				m.lastDone = time.Now()
 			}
 		case strings.HasSuffix(ev.Type, "_errored"):
 			if t, ok := m.tasks[addr]; ok {
@@ -319,6 +321,7 @@ func (m *model) handleEvent(ev *Event) {
 			}
 			if m.stage == stageApplying && ev.Type == "apply_errored" {
 				m.failed++ // provision_errored is followed by apply_errored for the same resource
+				m.lastDone = time.Now()
 			}
 		}
 	}
@@ -459,6 +462,7 @@ func (m model) beginApply() (tea.Model, tea.Cmd) {
 	m.completed, m.failed = 0, 0
 	m.total = m.counts.hooks()
 	m.startedAt = time.Now()
+	m.lastDone = m.startedAt
 	for _, d := range m.diags { // plan-phase warnings (deprecations...) would otherwise be lost
 		if d.Severity == "warning" {
 			m.carried = append(m.carried, d)

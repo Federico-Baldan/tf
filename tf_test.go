@@ -868,3 +868,66 @@ func TestKeyDuringFinishQuits(t *testing.T) {
 		t.Error("q during the hold should just quit")
 	}
 }
+
+// the highlight starts only after stallAfter without a finished resource,
+// moves right to left, and slows as the bar fills (3, 2, then 1 cell per
+// frame), never leaving the bar
+func TestSweepBackwardsDecelerating(t *testing.T) {
+	if lo, hi := sweep(stallAfter-time.Millisecond, 4, 9); lo != -1 || hi != -1 {
+		t.Fatalf("lit before the stall: [%d,%d)", lo, hi)
+	}
+	for _, c := range []struct{ done, total, speed int }{{1, 9, 3}, {4, 9, 2}, {8, 9, 1}} {
+		prev := barW + 1
+		for k := 0; k < 6; k++ {
+			lo, hi := sweep(stallAfter+time.Duration(k)*tickEvery, c.done, c.total)
+			if lo < 0 || hi > barW || hi <= lo {
+				t.Fatalf("%d/%d frame %d: [%d,%d) outside the bar", c.done, c.total, k, lo, hi)
+			}
+			if k > 0 && prev-lo != c.speed {
+				t.Errorf("%d/%d frame %d: moved %d cells, want %d to the left", c.done, c.total, k, prev-lo, c.speed)
+			}
+			prev = lo
+		}
+		// one pass, then exactly 4 dark frames before the next
+		dark := 0
+		for k := 6; ; k++ {
+			lo, hi := sweep(stallAfter+time.Duration(k)*tickEvery, c.done, c.total)
+			if hi > lo && dark > 0 {
+				break
+			}
+			if hi <= lo {
+				dark++
+			}
+		}
+		if dark != 4 {
+			t.Errorf("%d/%d: %d dark frames between passes, want 4", c.done, c.total, dark)
+		}
+	}
+}
+
+// a stalled apply draws the highlight without changing the gauge's glyphs
+func TestProgressLineSweepKeepsGauge(t *testing.T) {
+	sgr := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	m := model{stage: stageApplying, cfg: config{sub: "apply"}, total: 9, completed: 4,
+		tasks: map[string]*task{}, lastDone: time.Now().Add(-stallAfter - 3*tickEvery)}
+	line := sgr.ReplaceAllString(m.progressLine(time.Second), "")
+	if want := " 44% " + strings.Repeat("━", 10) + strings.Repeat("─", 14) + " 4/9"; !strings.HasPrefix(line, want) {
+		t.Fatalf("got %q, want it to start with %q", line, want)
+	}
+}
+
+// the indeterminate slider is always barW cells and its cyan run moves
+func TestSliderWidthAndMotion(t *testing.T) {
+	sgr := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	seen := map[int]bool{}
+	for spin := range 11 {
+		s := sgr.ReplaceAllString(model{spin: spin}.slider(), "")
+		if n := utf8.RuneCountInString(s); n != barW {
+			t.Fatalf("spin %d: %d cells, want %d: %q", spin, n, barW, s)
+		}
+		seen[strings.Index(s, "━")] = true
+	}
+	if len(seen) < 5 {
+		t.Errorf("run barely moves: start cells %v", seen)
+	}
+}
